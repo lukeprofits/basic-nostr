@@ -376,3 +376,73 @@ def test_two_threads_publishing_at_once_each_get_their_own_answer(relays, pair):
     assert len(results) == 4
     for eid, responses in results.values():
         assert all(r[0] == "OK" and r[1] == eid for _, r in responses)
+
+
+class DeafRelay:
+    """Shakes hands, and then never reads another byte: what is sent to it
+    fills up on the way, and a send with no limit never returns."""
+
+    def __init__(self):
+        import base64
+        import hashlib
+        import socket
+
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen()
+        self.url = f"ws://127.0.0.1:{self.server.getsockname()[1]}"
+        self.kept = []
+
+        def shake():
+            while True:
+                try:
+                    conn, _ = self.server.accept()
+                except OSError:
+                    return
+                self.kept.append(conn)
+                asked = b""
+                while b"\r\n\r\n" not in asked:
+                    asked += conn.recv(4096)
+                key = next(
+                    line.split(b": ")[1]
+                    for line in asked.split(b"\r\n")
+                    if line.lower().startswith(b"sec-websocket-key")
+                )
+                magic = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                answer = base64.b64encode(hashlib.sha1(key + magic).digest())
+                conn.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                    + answer
+                    + b"\r\n\r\n"
+                )
+
+        threading.Thread(target=shake, daemon=True).start()
+
+    def close(self):
+        self.server.close()
+        for conn in self.kept:
+            conn.close()
+
+
+def test_a_relay_that_stops_reading_holds_nobody_up(monkeypatch):
+    from basic_nostr import basic_nostr as inner
+
+    monkeypatch.setattr(inner, "SEND_TIMEOUT_S", 0.5)
+    deaf = DeafRelay()
+    client = NostrClient(make_keys()[1], relay_urls=[deaf.url])
+    slowest, connections = 0.0, 0
+    ended = time.monotonic() + 30
+    try:
+        # until it has been given up on, and joined anew, more than once
+        while len(deaf.kept) < 3 and time.monotonic() < ended:
+            began = time.monotonic()
+            client.publish(20078, "x" * 60_000, wait=False)
+            slowest = max(slowest, time.monotonic() - began)
+        connections = len(deaf.kept)
+    finally:
+        client.close()
+        deaf.close()
+    assert connections >= 3
+    assert slowest < 10

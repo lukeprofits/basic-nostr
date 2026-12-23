@@ -2,7 +2,7 @@ from setuptools import setup
 
 setup(
     name='basic-nostr',
-    version='1.3.1',
+    version='1.3.2',
     author="Luke Profits",
     description="An intentionally tiny Nostr library for Python: Keys, DMs, Posts, & Products.",
     long_description=open("README.md").read(),

@@ -421,13 +421,29 @@ async def connect_to_relays(relay_urls=None, proxy=None):
     return relays
 
 
+#: A relay that takes no more of what it is sent is given up on after this long.
+#: Without a limit a send to one that has stopped reading never returns.
+SEND_TIMEOUT_S = 5.0
+
+
+async def _send(ws, message):
+    """Send one message, or raise TimeoutError if the relay does not take it."""
+    await asyncio.wait_for(ws.send(message), timeout=SEND_TIMEOUT_S)
+
+
 async def close_relays(relays):
-    """Close all relay WebSocket connections."""
-    for url, ws in relays:
+    """Close all relay WebSocket connections, together and in bounded time: one
+    that does not answer its goodbye is hung up on."""
+
+    async def close(ws):
         try:
-            await ws.close()
-        except Exception:
-            pass
+            await asyncio.wait_for(ws.close(), timeout=2.0)
+        except (Exception, asyncio.CancelledError):
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                transport.abort()
+
+    await asyncio.gather(*[close(ws) for _url, ws in relays], return_exceptions=True)
 
 
 async def _send_to_relays(relays, message):
@@ -442,7 +458,7 @@ async def _send_to_relays(relays, message):
 
     async def _send_one(url, ws):
         try:
-            await ws.send(msg_str)
+            await _send(ws, msg_str)
             # Loop until we get the OK for our event, skipping AUTH/NOTICE/etc
             deadline = asyncio.get_event_loop().time() + 5.0
             while True:
@@ -634,7 +650,7 @@ async def read_events_from_relays(
     async def _read_from_relay(url, ws):
         events = []
         try:
-            await ws.send(json.dumps(["REQ", sub_id, filt]))
+            await _send(ws, json.dumps(["REQ", sub_id, filt]))
             while True:
                 raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
                 msg = json.loads(raw)
@@ -650,7 +666,7 @@ async def read_events_from_relays(
             logger.warning("error reading from %s: %s", url, e)
         finally:
             try:
-                await ws.send(json.dumps(["CLOSE", sub_id]))
+                await _send(ws, json.dumps(["CLOSE", sub_id]))
             except Exception:
                 pass
         return events
@@ -687,7 +703,7 @@ async def _send_without_waiting(relays, message):
 
     async def _send_one(url, ws):
         try:
-            await ws.send(msg_str)
+            await _send(ws, msg_str)
             # bounded: a relay that never falls silent cannot hold us here
             for _ in range(64):
                 try:
@@ -835,7 +851,7 @@ async def listen(
                 if url.startswith("wss://"):
                     kwargs["ssl"] = ssl_context
                 async with websockets.connect(url, **kwargs) as ws:
-                    await ws.send(json.dumps(["REQ", sub_id, filt]))
+                    await _send(ws, json.dumps(["REQ", sub_id, filt]))
                     async for raw in ws:
                         try:
                             msg = json.loads(raw)
