@@ -69,7 +69,6 @@ DEFAULT_RELAYS = [
     "wss://relay.noswhere.com",
     "wss://nostr.mom",
     "wss://offchain.pub",
-    "wss://nostr-pub.wellorder.net",
     "wss://nostr.oxtr.dev",
 ]
 
