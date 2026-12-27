@@ -496,3 +496,13 @@ def test_a_relay_that_never_stops_sending_is_not_listened_to_for_ever(monkeypatc
     finally:
         loop.call_soon_threadsafe(loop.stop)
     assert sent["junk"] > 50
+
+
+def test_connecting_again_leaves_nothing_open(relays, pair):
+    client, _ = pair
+    client.connect()
+    first = client._relays
+    client.connect()
+    assert client._relays is not first
+    assert all(ws.close_code is not None for _, ws in first)
+    assert client.read_events(kinds=[1]) == []

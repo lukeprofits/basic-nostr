@@ -135,7 +135,9 @@ class NostrClient:
 
     @_one_at_a_time
     def connect(self, relay_urls=None):
-        """Connect to relays. Called automatically on first use."""
+        """Connect to relays. Called automatically on first use. Called again, it
+        begins anew with all of them: one that was out of reach before may not be."""
+        self._drop_connections()
         urls = relay_urls or self._relay_urls
         self._relays = _run(_async.connect_to_relays(urls, proxy=self._proxy))
         return self
