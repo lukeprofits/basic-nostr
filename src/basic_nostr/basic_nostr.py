@@ -593,6 +593,19 @@ async def list_product(
 # ─── 6. Read events from relays ──────────────────────────────────────────────
 
 
+#: The most a read waits for one relay, whatever it goes on sending
+READ_TIMEOUT_S = 30.0
+
+
+def _is_event(event):
+    """Has it the shape of one? A relay may send anything at all."""
+    return (
+        isinstance(event, dict)
+        and isinstance(event.get("id"), str)
+        and isinstance(event.get("created_at"), int)
+    )
+
+
 async def read_events_from_relays(
     relays,
     authors=None,
@@ -648,13 +661,21 @@ async def read_events_from_relays(
     # Send REQ to all relays concurrently, collect events until EOSE
     async def _read_from_relay(url, ws):
         events = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + READ_TIMEOUT_S
         try:
             await _send(ws, json.dumps(["REQ", sub_id, filt]))
-            while True:
-                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            # A relay decides what it sends, and when it is done. One that never
+            # is, or sends more than was asked for, is not listened to for ever.
+            while len(events) < limit:
+                left = min(10.0, deadline - loop.time())
+                raw = await asyncio.wait_for(ws.recv(), timeout=max(left, 0.0))
                 msg = json.loads(raw)
+                if not isinstance(msg, list) or not msg:
+                    continue
                 if msg[0] == "EVENT" and msg[1] == sub_id:
-                    events.append(msg[2])
+                    if _is_event(msg[2]):
+                        events.append(msg[2])
                 elif msg[0] == "EOSE" and msg[1] == sub_id:
                     break
                 elif msg[0] == "CLOSED":

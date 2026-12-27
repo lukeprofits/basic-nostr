@@ -446,3 +446,53 @@ def test_a_relay_that_stops_reading_holds_nobody_up(monkeypatch):
         deaf.close()
     assert connections >= 3
     assert slowest < 10
+
+
+def test_a_relay_that_never_stops_sending_is_not_listened_to_for_ever(monkeypatch):
+    """One relay could hold a reader, and fill its memory, for good."""
+    from basic_nostr import basic_nostr as inner
+
+    monkeypatch.setattr(inner, "READ_TIMEOUT_S", 2.0)
+    sent = {"junk": 0}
+    ready, url = threading.Event(), []
+    loop = asyncio.new_event_loop()
+
+    async def flood(ws, what):
+        sub = json.loads(await ws.recv())[1]
+        n = 0
+        while True:
+            n += 1
+            await ws.send(json.dumps(["EVENT", sub, what(n)]))
+            sent["junk"] += 1
+
+    def of_events(n):
+        return {"id": f"{n:064x}", "created_at": n, "kind": 1, "tags": []}
+
+    async def serve(what):
+        async def client(ws):
+            try:
+                await flood(ws, what)
+            except websockets.ConnectionClosed:
+                pass
+
+        server = await websockets.serve(client, "127.0.0.1", 0)
+        url.append(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+
+    async def both():
+        await serve(of_events)
+        await serve(lambda n: ["no event", None, {"id": 1}, {"id": "a"}][n % 4])
+        ready.set()
+
+    loop.create_task(both())
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    assert ready.wait(10)
+    try:
+        for where, most in ((url[0], 50), (url[1], 0)):
+            client = NostrClient(make_keys()[1], relay_urls=[where])
+            began = time.monotonic()
+            assert len(client.read_events(kinds=[1], limit=50)) == most
+            assert time.monotonic() - began < 8
+            client.close()
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+    assert sent["junk"] > 50
