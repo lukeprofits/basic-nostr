@@ -48,13 +48,13 @@ import time
 import uuid
 
 import websockets
-from bech32 import bech32_encode, bech32_decode, convertbits
-from coincurve import PrivateKey, PublicKeyXOnly
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher
 from cryptography.hazmat.primitives.ciphers.algorithms import ChaCha20
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+
+from . import _curve
 
 # A library does not write to its program's output: what it has to say goes
 # to this logger, which the program shows or not as it likes.
@@ -86,8 +86,8 @@ DEFAULT_RELAYS = [
 #
 # THREE PITFALLS with bech32 encoding (documented here so we don't forget):
 #   1. bech32 vs bech32m — NIP-19 mandates bech32 (checksum constant=1),
-#      NOT bech32m (constant=0x2bc830a3). We use the fiatjaf bech32 package
-#      which only supports bech32, so this pitfall is avoided by default.
+#      NOT bech32m (constant=0x2bc830a3). `_curve` knows bech32
+#      alone, so this pitfall is avoided.
 #   2. No witness version — Bitcoin segwit prepends a version byte. Nostr
 #      does NOT. If you accidentally include one, Amethyst's regex won't match.
 #   3. Padding byte — convertbits(5→8) adds a trailing zero byte. Must strip
@@ -106,11 +106,7 @@ def _privkey_to_hex(private_key):
     so callers never need to worry about format conversion.
     """
     if private_key.startswith("nsec1"):
-        hrp, data = bech32_decode(private_key)
-        if hrp != "nsec" or data is None:
-            raise ValueError(f"Invalid nsec key")
-        # convertbits 5→8 adds trailing padding byte — must strip it
-        return bytes(convertbits(data, 5, 8)[:-1]).hex()
+        return _curve.from_text("nsec", private_key).hex()
     elif len(private_key) == 64:
         # Already hex
         return private_key.lower()
@@ -132,11 +128,7 @@ def _pubkey_to_hex(public_key):
     so callers never need to worry about format conversion.
     """
     if public_key.startswith("npub1"):
-        hrp, data = bech32_decode(public_key)
-        if hrp != "npub" or data is None:
-            raise ValueError(f"Invalid npub key")
-        # convertbits 5→8 adds trailing padding byte — must strip it
-        return bytes(convertbits(data, 5, 8)[:-1]).hex()
+        return _curve.from_text("npub", public_key).hex()
     elif len(public_key) == 64:
         # Already hex
         return public_key.lower()
@@ -150,7 +142,7 @@ def _pubkey_to_hex(public_key):
 def _hex_to_npub(pubkey_hex):
     """Convert a hex public key to npub bech32 format."""
     pubkey_bytes = bytes.fromhex(pubkey_hex)
-    return bech32_encode("npub", convertbits(pubkey_bytes, 8, 5))
+    return _curve.to_text("npub", pubkey_bytes)
 
 
 # ─── 1. Key generation ───────────────────────────────────────────────────────
@@ -175,14 +167,10 @@ def make_keys(format="bech32"):
 
     privkey_bytes = secrets.token_bytes(32)
 
-    # coincurve validates the key is in [1, n-1] where n is the secp256k1
-    # curve order. Invalid keys (all zeros, >= n) raise ValueError.
-    PrivateKey(privkey_bytes)
-
     # x-only public key (32 bytes) — the format Nostr uses everywhere.
     # This is the x-coordinate of the EC point, with y implicitly even (BIP-340).
-    xonly_pubkey = PublicKeyXOnly.from_secret(privkey_bytes)
-    pubkey_bytes = xonly_pubkey.format()  # 32 bytes
+    # Raises ValueError for a key outside [1, n-1].
+    pubkey_bytes = _curve.public_key(privkey_bytes)
 
     if format == "bytes":
         return (pubkey_bytes, privkey_bytes)
@@ -192,8 +180,8 @@ def make_keys(format="bech32"):
 
     # bech32 encode — NOT bech32m, NO witness version byte.
     # See module-level comment for the three pitfalls.
-    nsec = bech32_encode("nsec", convertbits(privkey_bytes, 8, 5))
-    npub = bech32_encode("npub", convertbits(pubkey_bytes, 8, 5))
+    nsec = _curve.to_text("nsec", privkey_bytes)
+    npub = _curve.to_text("npub", pubkey_bytes)
 
     # Sanity check: Amethyst expects "nsec1"/"npub1" + 58 chars = 63 total
     assert len(nsec) == 63, f"nsec wrong length: {len(nsec)} (expected 63)"
@@ -226,16 +214,8 @@ def keys_from_nsec(nsec, format="bech32"):
     if format not in ("hex", "bech32", "bytes", "all"):
         raise ValueError(f"format must be 'hex', 'bech32', 'bytes', or 'all', got '{format}'")
 
-    hrp, data = bech32_decode(nsec)
-    if hrp != "nsec" or data is None:
-        raise ValueError(f"Invalid nsec: expected hrp='nsec', got '{hrp}'")
-    # convertbits(data, 5, 8) produces a trailing padding byte — strip it
-    privkey_bytes = bytes(convertbits(data, 5, 8)[:-1])
-    if len(privkey_bytes) != 32:
-        raise ValueError(f"Decoded key is {len(privkey_bytes)} bytes, expected 32")
-
-    xonly_pubkey = PublicKeyXOnly.from_secret(privkey_bytes)
-    pubkey_bytes = xonly_pubkey.format()
+    privkey_bytes = _curve.from_text("nsec", nsec)
+    pubkey_bytes = _curve.public_key(privkey_bytes)
 
     if format == "bytes":
         return (pubkey_bytes, privkey_bytes)
@@ -243,7 +223,7 @@ def keys_from_nsec(nsec, format="bech32"):
     if format == "hex":
         return (pubkey_bytes.hex(), privkey_bytes.hex())
 
-    npub = bech32_encode("npub", convertbits(pubkey_bytes, 8, 5))
+    npub = _curve.to_text("npub", pubkey_bytes)
 
     if format == "all":
         return {
@@ -264,8 +244,7 @@ def keys_from_nsec(nsec, format="bech32"):
 
 def _pubkey_hex_from_privkey_hex(private_key_hex):
     """Derive the x-only public key hex from a private key hex string."""
-    xonly = PublicKeyXOnly.from_secret(bytes.fromhex(private_key_hex))
-    return xonly.format().hex()
+    return _curve.public_key(bytes.fromhex(private_key_hex)).hex()
 
 
 def _build_event(pubkey_hex, kind, content, tags, created_at=None):
@@ -303,9 +282,8 @@ def _sign_event(event_dict, private_key_hex):
 
     Mutates event_dict by adding the 'sig' field. Returns the event.
     """
-    privkey = PrivateKey(bytes.fromhex(private_key_hex))
     event_id_bytes = bytes.fromhex(event_dict["id"])
-    sig = privkey.sign_schnorr(event_id_bytes)
+    sig = _curve.sign(bytes.fromhex(private_key_hex), event_id_bytes)
     event_dict["sig"] = sig.hex()
     return event_dict
 
@@ -334,10 +312,10 @@ def verify_event(event):
 def _verify_event_signature(event_dict):
     """Verify a Nostr event's Schnorr signature. Returns True/False."""
     try:
-        pubkey = PublicKeyXOnly(bytes.fromhex(event_dict["pubkey"]))
+        pubkey = bytes.fromhex(event_dict["pubkey"])
         sig = bytes.fromhex(event_dict["sig"])
         msg = bytes.fromhex(event_dict["id"])
-        return pubkey.verify(sig, msg)
+        return _curve.verify(pubkey, msg, sig)
     except Exception:
         return False
 
@@ -389,8 +367,8 @@ async def connect_to_relays(relay_urls=None, proxy=None):
         pass  # Use system certs if certifi not installed
 
     # websockets>=15 has native proxy support (uses python-socks for socks5).
-    # Only pass proxy when set so we don't pick up ambient env proxies —
-    # with proxy=None this is the exact same connect() call as always.
+    # With none given it goes as the machine is set to go: websockets>=15 looks
+    # at HTTPS_PROXY and its like by itself.
     extra = {}
     if proxy:
         _require_proxy_support()
@@ -459,9 +437,9 @@ async def _send_to_relays(relays, message):
         try:
             await _send(ws, msg_str)
             # Loop until we get the OK for our event, skipping AUTH/NOTICE/etc
-            deadline = asyncio.get_event_loop().time() + 5.0
+            deadline = asyncio.get_running_loop().time() + 5.0
             while True:
-                remaining = deadline - asyncio.get_event_loop().time()
+                remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     return (url, ["ERROR", "timeout waiting for OK"])
                 raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
@@ -859,7 +837,7 @@ async def listen(
         except Exception as e:
             logger.warning("on_event raised: %s", e)
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     async def _one_relay(url):
         wait = 1.0
@@ -1050,8 +1028,8 @@ def parse_stall(event):
 #   - HMAC-SHA256 for authentication
 #   - Custom power-of-2 padding to reduce length leakage
 #
-# IMPORTANT: We use `cryptography` for ECDH (not `coincurve`) because
-# coincurve's ecdh() returns SHA-256(shared_point) by default, but
+# IMPORTANT: We use `cryptography` for ECDH because
+# others' ecdh() returns SHA-256(shared_point) by default, but
 # NIP-44 needs the RAW x-coordinate of the shared point, unhashed.
 # ─────────────────────────────────────────────────────────────────────────────
 
