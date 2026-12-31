@@ -23,6 +23,7 @@ class Relay:
     def __init__(self):
         self.subs = {}  # websocket -> {sub id: filter}
         self.kept = []  # events a REQ is answered with
+        self.told = []  # the User-Agent of each that connected
         self.ok_delay = 0.0  # seconds before answering OK: a relay far away
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
@@ -55,6 +56,7 @@ class Relay:
 
     async def _client(self, ws):
         self.subs[ws] = {}
+        self.told.append(ws.request.headers.get("User-Agent"))
         try:
             async for raw in ws:
                 msg = json.loads(raw)
@@ -506,3 +508,14 @@ def test_connecting_again_leaves_nothing_open(relays, pair):
     assert client._relays is not first
     assert all(ws.close_code is not None for _, ws in first)
     assert client.read_events(kinds=[1]) == []
+
+
+def test_a_relay_is_told_nothing_of_the_machine(relays, pair):
+    """Not which Python or websockets runs here, which tells one program from another:
+    not where it posts and reads, nor where it listens."""
+    client, _ = pair
+    client.connect()
+    client.listen(lambda event: None, kinds=[1], ready_s=5)
+    told = [name for relay in relays for name in relay.told]
+    assert len(told) >= 2 * len(relays)
+    assert set(told) == {"basic-nostr"}

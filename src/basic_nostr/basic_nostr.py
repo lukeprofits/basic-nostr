@@ -60,6 +60,11 @@ from . import _curve
 # to this logger, which the program shows or not as it likes.
 logger = logging.getLogger("basic_nostr")
 
+# What a relay is told that it talks to. Left to itself websockets says which version
+# of it and of Python run here: over Tor and by other keys, that still tells one
+# machine from another.
+USER_AGENT = "basic-nostr"
+
 # ─── Default relays ──────────────────────────────────────────────────────────
 
 DEFAULT_RELAYS = [
@@ -378,7 +383,7 @@ async def connect_to_relays(relay_urls=None, proxy=None):
         try:
             # ws:// (a relay on this machine, or a .onion) has no TLS to check
             tls = {"ssl": ssl_context} if url.startswith("wss://") else {}
-            ws = await websockets.connect(url, **tls, **extra)
+            ws = await websockets.connect(url, user_agent_header=USER_AGENT, **tls, **extra)
             return (url, ws)
         except Exception as e:
             # A program exiting has shut the pool name lookups run on: every
@@ -845,7 +850,7 @@ async def listen(
         while True:
             began = loop.time()
             try:
-                kwargs = dict(extra)
+                kwargs = dict(extra, user_agent_header=USER_AGENT)
                 if url.startswith("wss://"):
                     kwargs["ssl"] = ssl_context
                 async with websockets.connect(url, **kwargs) as ws:

@@ -177,6 +177,9 @@ Use `socks5h://` (not `socks5://`) so relay hostnames resolve *through* the prox
 no DNS leak, and `.onion` relays work. Without `proxy=`, nothing changes: no proxy
 dependencies are needed and connections go out directly, same as always.
 
+A relay is told `basic-nostr` as the program's name, the same for everybody, and not
+which version of Python runs on your machine.
+
 ### Async API
 
 All async functions are also exported if you need them directly:
